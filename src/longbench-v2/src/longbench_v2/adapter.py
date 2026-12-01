@@ -60,6 +60,8 @@ class LongBenchItem:
 
 class LongBenchV2Adapter:
     _TEMPLATE_DIR = Path(__file__).parent / "task-template"
+    # Parity subset quotas per length bucket (sum = 50); see _select_split.
+    PARITY_QUOTA = {"short": 18, "medium": 21, "long": 11}
     _DOMAINS = {
         "Single-Document QA": "single-doc-qa",
         "Multi-Document QA": "multi-doc-qa",
@@ -163,17 +165,22 @@ class LongBenchV2Adapter:
         if self.split == "full":
             return items
         if self.split == "parity":
-            # Stratified subset for parity: every 3rd item within each
-            # (domain, difficulty, length) stratum, in dataset order.
+            # 50-task parity subset (~10% of 503), agreed with the Harbor team:
+            # stratified by length in proportion to the full set
+            # (18 short / 21 medium / 11 long), evenly spaced in pinned dataset
+            # order within each bucket. A pure function of the pinned data.json.
             from collections import defaultdict
 
-            buckets: dict[tuple[str, str, str], list[LongBenchItem]] = defaultdict(list)
+            by_length: dict[str, list[LongBenchItem]] = defaultdict(list)
             for item in items:
-                r = item.record
-                buckets[(r["domain"], r["difficulty"], r["length"])].append(item)
+                by_length[str(item.record["length"])].append(item)
             chosen: list[LongBenchItem] = []
-            for key in sorted(buckets):
-                chosen.extend(buckets[key][::3])
+            for length, quota in self.PARITY_QUOTA.items():
+                bucket = by_length.get(length, [])
+                if not bucket:
+                    continue
+                step = len(bucket) / quota
+                chosen.extend(bucket[int(j * step)] for j in range(quota))
             chosen.sort(key=lambda item: item.index)
             return chosen
         raise ValueError(f"Unknown split: {self.split!r} (expected 'full' or 'parity')")

@@ -44,7 +44,7 @@ def main() -> None:
         "--split",
         choices=["full", "parity"],
         default="full",
-        help="full = all 503 questions; parity = stratified subset for parity runs",
+        help="full = all 503 questions; parity = 50-task length-stratified subset (18 short / 21 medium / 11 long) for parity runs",
     )
     parser.add_argument(
         "--data-path",

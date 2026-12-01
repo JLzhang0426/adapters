@@ -1,4 +1,8 @@
-schema_version = "1.1"
+schema_version = "1.4"
+
+# The agent's answer file is collected after the agent phase and restored at the
+# same path inside the separate verifier container (see [verifier] below).
+artifacts = [{ source = "/app/answer.txt" }]
 
 [task]
 name = "thudm/longbench-v2__{task_id}"
@@ -26,7 +30,10 @@ length = "{length}"
 dataset_revision = "{dataset_revision}"
 upstream_code_revision = "{upstream_code_revision}"
 
+# Grading runs in a dedicated container built from tests/Dockerfile, never in the
+# agent's container. Its only input from the agent is the /app/answer.txt artifact.
 [verifier]
+environment_mode = "separate"
 timeout_sec = 120.0
 
 [agent]

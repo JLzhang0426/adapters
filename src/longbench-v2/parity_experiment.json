@@ -1,13 +1,13 @@
 [
   {
     "adapter_name": "longbench-v2",
-    "agent": "<agent>@<version>",
-    "model": "<model>",
+    "agent": "claude-code@<version>",
+    "model": "claude-haiku-5-5",
     "date": "YYYY-MM-DD",
     "adapted_benchmark_size": 503,
-    "parity_benchmark_size": null,
-    "number_of_runs": null,
-    "notes": "Parity pending.",
+    "parity_benchmark_size": 50,
+    "number_of_runs": 3,
+    "notes": "Parity pending (API key from the Harbor team). Agreed setting: claude-code + claude-haiku-5-5 on both sides, 50-task length-stratified subset (18 short / 21 medium / 11 long; --split parity; task ids in README), 3 runs per side. File-reading agent protocol (fork runner pred_agent.py vs. Harbor) is the parity row; unmodified pred.py single-call numbers are reference only.",
     "original_parity_repo": "https://github.com/THUDM/LongBench",
     "adapter_pr": [],
     "dataset_pr": [],

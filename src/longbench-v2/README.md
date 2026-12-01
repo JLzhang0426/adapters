@@ -16,8 +16,9 @@ words) with **503 human-written, expert-reviewed multiple-choice questions**
 | Code Repository Understanding | 50 |
 | Long Structured Data Understanding | 33 |
 
-- **Adapter size:** 503 tasks (the full dataset; nothing excluded). A
-  stratified `parity` split of 176 tasks is also available (`--split parity`).
+- **Adapter size:** 503 tasks (the full dataset; nothing excluded). A 50-task
+  length-stratified `parity` split (~10%, agreed with the Harbor team) is also
+  available (`--split parity`).
 - **Source:** <https://github.com/THUDM/LongBench>, data from
   <https://huggingface.co/datasets/zai-org/LongBench-v2> (formerly
   `THUDM/LongBench-v2`; `data.json`, ungated).
@@ -56,14 +57,22 @@ metric is zero-shot accuracy.
   subset cannot drift (`--skip-checksum` opts out, for experiments only).
 - Each task image is `python:3.12-slim` plus the context file; no services,
   no network, no model calls in the verifier.
+- **Separate verifier** (Harbor ≥ 0.27 default for new tasks): grading runs in
+  a dedicated container built from `tests/Dockerfile`, with `grade.py` and the
+  gold `expected.json` baked in. The only agent-produced input is the
+  `/app/answer.txt` artifact that Harbor collects after the agent phase, so
+  nothing in the agent's container can affect grading, and finished trials can
+  be regraded (`harbor regrade`) without rerunning the agent.
 - Deterministic verifier: `extract_answer` is a verbatim port of the official
   `pred.py::extract_answer` (same two regexes, nothing more), and reward
   follows `result.py`'s default accuracy (unparseable / missing answer = 0).
 - `task.toml` metadata carries `domain`, `difficulty` (easy/hard) and `length`
   (short/medium/long) for per-split reporting; `tests/expected.json` carries
   the same plus `sub_domain`.
-- `--split parity`: stratified subset (every 3rd item per
-  domain × difficulty × length stratum, 176 tasks) for cheaper parity runs.
+- `--split parity`: the 50-task parity subset — 18 short / 21 medium / 11 long
+  (proportional to the full set), evenly spaced in pinned dataset order within
+  each bucket, so it is a pure function of the pinned `data.json`. Task ids are
+  listed in the Parity section.
 - Oracle writes the gold letter in the official response format.
 - `scripts/summarize.py` reports attempted / scored / failed trial counts
   (failed trials listed with their cause) and accuracy both over scored trials
@@ -75,7 +84,7 @@ metric is zero-shot accuracy.
 ```text
 datasets/longbench-v2/
 ├── longbench-v2-66ead7bd5a08c7b9b35dca7a/
-│   ├── task.toml
+│   ├── task.toml                 # separate verifier; artifacts = ["/app/answer.txt"]
 │   ├── instruction.md            # official 0-shot prompt + file pointers
 │   ├── environment/
 │   │   ├── Dockerfile            # python:3.12-slim, COPY context.txt /app/
@@ -83,6 +92,7 @@ datasets/longbench-v2/
 │   ├── solution/
 │   │   └── solve.sh              # writes "The correct answer is (X)" to /app/answer.txt
 │   └── tests/
+│       ├── Dockerfile            # verifier image: python:3.12-slim + this directory at /tests/
 │       ├── expected.json         # gold letter + metadata
 │       ├── grade.py              # official extract_answer logic
 │       └── test.sh
@@ -141,7 +151,7 @@ uv run --project src/longbench-v2 harbor trial start -p datasets/longbench-v2/<t
 cd src/longbench-v2
 uv sync
 uv run longbench-v2 --output-dir ../../datasets/longbench-v2                    # all 503 tasks
-uv run longbench-v2 --output-dir ../../datasets/longbench-v2 --split parity     # 176-task parity subset
+uv run longbench-v2 --output-dir ../../datasets/longbench-v2 --split parity     # 50-task parity subset
 uv run longbench-v2 --output-dir ../../datasets/longbench-v2 --task-ids 66ead7bd5a08c7b9b35dca7a
 ```
 
@@ -165,6 +175,14 @@ parse `status` (`answered` / `unparseable_answer` / `missing_answer_file`) and
 the pinned revisions are written to `/logs/verifier/result.json` so per-split
 accuracy can be aggregated from a job directory.
 
+The verifier runs in its own container (`[verifier] environment_mode =
+"separate"`, image from `tests/Dockerfile`). `/app/answer.txt` is declared as a
+task artifact, so Harbor copies it out of the agent's container after the agent
+phase and restores it at the same path in the verifier container before
+`test.sh` runs; if the agent never wrote it, the artifact is recorded as missing
+and `grade.py` scores `missing_answer_file` = 0. The agent never has access to
+`/tests/` (grader or gold answer) in either container.
+
 Grader controls on a generated task (gold = D): official format → 1; wrong
 letter → 0; missing file → 0; prose without the sentence → 0; `D`, `(D)`,
 `d.` → 0; `The correct answer is D` → 1; `**The correct answer is (D)**` → 1.
@@ -175,8 +193,11 @@ letter → 0; missing file → 0; prose without the sentence → 0; `D`, `(D)`,
 `nop` run (no answer written) scores 0 on every task, confirming the grader is
 not vacuous.
 
-Oracle run over all 503 tasks with the final (verbatim-upstream) parser and
-pinned dataset (local Docker, 2026-11-09, Harbor 0.25.0, 8 concurrent trials):
+Oracle run over all 503 tasks with the separate verifier (`[verifier]
+environment_mode = "separate"`, grading in a container built from
+`tests/Dockerfile` with `/app/answer.txt` collected as an artifact), the final
+(verbatim-upstream) parser and pinned dataset (local Docker, 2026-11-30, Harbor
+0.27.0, 8 concurrent trials):
 
 ```text
 longbench-v2 • oracle
@@ -185,7 +206,7 @@ longbench-v2 • oracle
 ┡━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━┩
 │    503 │          0 │ 1.000 │
 └────────┴────────────┴───────┘
-Total runtime: 47m 33s
+Total runtime: 2h 9m 21s
 ```
 
 `scripts/summarize.py` on the job directory:
@@ -204,9 +225,26 @@ accuracy (attempted, failures = 0)           n= 503  acc=100.00%
 scored trials with unparseable/missing answers: 0
 ```
 
-(An earlier run on 2026-11-06 with the previous parser also scored 503/503 in
-24m 30s; the parser change only removes leniency, so the oracle format is
-unaffected.)
+Separate-verifier controls on one representative task,
+`longbench-v2-66ead7bd5a08c7b9b35dca7a` (gold answer D), Harbor 0.27.0:
+
+| Submission                                   | Reward | `result.json` status  |
+|----------------------------------------------|-------:|-----------------------|
+| Reference solution (`solve.sh`, writes D)    |    1.0 | `answered`            |
+| Known-wrong submission (writes A)            |    0.0 | `answered`            |
+| No `/app/answer.txt` written (`nop` agent)   |    0.0 | `missing_answer_file` |
+
+Inspecting the kept images (`--no-delete`) confirms the split: the agent image
+contains only `/app/context.txt` and no `/tests`, while the verifier image
+contains `/tests/{test.sh,grade.py,expected.json}` and an empty `/app` until the
+artifact is restored. The artifact manifest lists `/app/answer.txt` as `ok` in the
+oracle case; in the missing case the download is best-effort (status `failed`,
+warning logged, trial continues and grades 0).
+
+(Earlier runs under the in-container verifier scored 503/503 as well: 2026-11-09
+on Harbor 0.25.0 in 47m 33s, and 2026-11-06 with the previous parser in 24m 30s.
+The longer runtime now is the per-trial verifier image build and artifact
+transfer, not grading.)
 
 ## Comparison with Original Benchmark (Parity)
 
@@ -216,8 +254,39 @@ team): Scenario 2 (the original harness is a direct LLM call) — fork
 Harbor-supported CLI agent (Codex or Claude Code) using the same prompt and
 answer file; run the same agent and model through Harbor; 3 runs each;
 accuracy overall and by difficulty/length reported as mean ± sample SEM.
-Because contexts reach 2M words, parity may use the `parity` split (176 tasks,
-stratified); the README will state the subset if so.
+Agreed with the Harbor team (PR #77, 2026-11-12/15): `claude-code` +
+`claude-haiku-5-5` on both sides, the 50-task `parity` split below, 3 runs
+per side.
+
+**Parity subset (50 tasks, `--split parity`).** Length-proportional (18 short /
+21 medium / 11 long), evenly spaced in pinned dataset order within each bucket
+(dataset indices 0, 1, 3, 23, 31, 40, 50, 59, 74, 78, 86, 101, 110, 125, 127,
+141, 159, 160, 164, 182, 187, 205, 207, 221, 230, 248, 253, 260, 271, 278, 292,
+309, 312, 326, 331, 344, 345, 367, 372, 373, 391, 401, 415, 420, 434, 443, 458,
+464, 465, 481). Composition: 17 easy / 33 hard; Single-Doc QA 17, Multi-Doc QA
+12, Long ICL 9, Code Repo 7, Long-dialogue 4, Long Structured 1; ~5.4M words in
+total.
+
+<details>
+<summary>Parity task ids (dataset <code>_id</code>; Harbor task = <code>longbench-v2-&lt;_id&gt;</code>)</summary>
+
+```text
+66fcffd9bb02136c067c94c5 66f36490821e116aacb2cc22 6723a1ccbb02136c067d70b3 67286634bb02136c067d91f0
+6724631ebb02136c067d7300 66f78ecfbb02136c067c2f12 66f3d738821e116aacb2f446 66fbab85bb02136c067c81dc
+66f2a255821e116aacb2a20b 670fbf5abb02136c067d2d9c 671b1335bb02136c067d4e88 66f3dd59821e116aacb2f6ba
+671b2c67bb02136c067d50f7 66f950acbb02136c067c5021 6703f57bbb02136c067cd714 66f6b623bb02136c067c2646
+66ed5be2821e116aacb1fb57 66fcfb5fbb02136c067c93ae 6723a0a7bb02136c067d7040 67249705bb02136c067d76d1
+66f9625fbb02136c067c5456 66f1ae08821e116aacb27c9c 66ebd0ea5a08c7b9b35dff57 6719bce5bb02136c067d4447
+66ec1aef821e116aacb1aa1a 66fcf36fbb02136c067c919e 66efd10f821e116aacb2437c 66fb75adbb02136c067c7d73
+66f67c18bb02136c067c21b8 66f3fb15821e116aacb303dc 66ebd22e5a08c7b9b35e0126 66ec3352821e116aacb1c085
+66f6a14dbb02136c067c2453 66f6bcf3bb02136c067c2703 66f43414821e116aacb310a1 66f535c5821e116aacb33168
+66ec21e6821e116aacb1b2d2 66ece958821e116aacb1df04 66fa1b54bb02136c067c5df7 66ec542b821e116aacb1cc87
+6725dd39bb02136c067d861b 66f2e0bc821e116aacb2bf37 66f57379821e116aacb33b7a 66f957e2bb02136c067c51c8
+66ec3644821e116aacb1c312 6719ef50bb02136c067d4911 670bffa2bb02136c067d23b5 66f2aac2821e116aacb2a9de
+670fb637bb02136c067d2b65 670646aebb02136c067cf85a
+```
+
+</details>
 
 **Two protocols, reported separately.** Upstream LongBench v2 is a
 *single-call, truncated-context* setting: the whole context is placed in one
@@ -234,21 +303,21 @@ the reference the paper used, not as a parity target. Any gap between (a) and
 
 | Agent | Model | Metric | Number of Runs | Dataset Size | Original Benchmark Performance | Harbor Adapter Performance |
 |-------|-------|--------|----------------|--------------|--------------------------------|----------------------------|
-| TBD (file-reading agent protocol, both sides) | TBD | Accuracy | 3 | TBD | TBD | TBD |
-| upstream `pred.py` (single-call, truncated context) — reference only | TBD | Accuracy | 3 | TBD | TBD | n/a |
+| claude-code (file-reading agent protocol, both sides) | claude-haiku-5-5 | Accuracy | 3 | 50 | TBD | TBD |
+| upstream `pred.py` (single-call, truncated context) — reference only | claude-haiku-5-5 | Accuracy | 3 | 50 | TBD | n/a |
 
 Reproduction requirements and steps:
 
 ```bash
 # Original side (fork link to be added): per-question CLI-agent runner using prompts/0shot.txt
 git clone https://github.com/THUDM/LongBench.git && cd LongBench && git checkout 2e00731f8d0bff23dc4325161044d0ed8af94c1e
-python pred_agent.py --agent codex --model <model>    # added in the parity fork: file-reading agent protocol
-python pred.py --model <model>                        # unmodified upstream: single-call, truncated-context reference
+python pred_agent.py --agent claude-code --model claude-haiku-5-5   # added in the parity fork: file-reading agent protocol
+python pred.py --model claude-haiku-5-5                            # unmodified upstream: single-call, truncated-context reference
 python result.py
 
 # Harbor side (from the adapters repository root)
 uv run --project src/longbench-v2 longbench-v2 --output-dir datasets/longbench-v2 --split parity
-uv run --project src/longbench-v2 harbor run -c src/longbench-v2/run_longbench-v2.yaml -a <agent> -m "<model>"
+uv run --project src/longbench-v2 harbor run -c src/longbench-v2/run_longbench-v2.yaml -a claude-code -m claude-haiku-5-5
 ```
 
 Accuracy = fraction of tasks with reward 1.0; per-split numbers come from
@@ -283,7 +352,8 @@ Accuracy = fraction of tasks with reward 1.0; per-split numbers come from
 
 ## Installation / Prerequisites
 
-- Docker and Harbor (`uv tool install harbor`, ≥ 0.25).
+- Docker and Harbor ≥ 0.27 (separate-verifier support; `uv sync` in
+  `src/longbench-v2` installs it).
 - `cd src/longbench-v2 && uv sync`.
 - ~500 MB disk for the dataset cache plus generated tasks.
 - No API keys are needed for generation or oracle runs.
@@ -300,6 +370,9 @@ Accuracy = fraction of tasks with reward 1.0; per-split numbers come from
   via the adapter template, or use the `parity` split.
 - Re-download data: delete `./.cache/longbench-v2/data.json` (relative to the
   working directory).
+- `missing_answer_file` although the agent wrote an answer: the answer must be
+  at exactly `/app/answer.txt` — it is the only artifact carried from the
+  agent's container into the separate verifier container.
 
 ## Citation
 
