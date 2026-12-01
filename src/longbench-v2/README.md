@@ -248,15 +248,64 @@ transfer, not grading.)
 
 ## Comparison with Original Benchmark (Parity)
 
-Parity has not been run yet. Planned setting (to be agreed with the Harbor
-team): Scenario 2 (the original harness is a direct LLM call) — fork
-`THUDM/LongBench` at the pinned revision and add a per-question runner for a
-Harbor-supported CLI agent (Codex or Claude Code) using the same prompt and
-answer file; run the same agent and model through Harbor; 3 runs each;
-accuracy overall and by difficulty/length reported as mean ± sample SEM.
-Agreed with the Harbor team (PR #77, 2026-11-12/15): `claude-code` +
-`claude-haiku-5-5` on both sides, the 50-task `parity` split below, 3 runs
-per side.
+Scenario 2 (the original harness is a direct LLM call): `THUDM/LongBench` was
+forked at the pinned revision and a per-question runner for a Harbor-supported
+CLI agent was added — https://github.com/JLzhang0426/LongBench/tree/harbor-parity
+(upstream `2e00731f` + `pred_agent.py`, `prompts/0shot_agent.txt`,
+`agent/Dockerfile`, `parity_ids.txt`; nothing else modified). Setting agreed
+with the Harbor team in PR #77: `claude-code` 2.1.333 + `claude-haiku-5-5` on
+both sides through the team's parity gateway, the 50-task `parity` split below,
+3 runs per side. Runs: 2026-11-30 (local Docker; Harbor 0.27.0 with the separate
+verifier, 4 concurrent trials; fork runner 2 concurrent containers).
+
+| Agent | Model | Metric | Number of Runs | Dataset Size | Original Benchmark Performance | Harbor Adapter Performance |
+|-------|-------|--------|----------------|--------------|--------------------------------|----------------------------|
+| claude-code 2.1.333 (file-reading agent protocol, both sides) | claude-haiku-5-5 | Accuracy (%) | 3 | 50 | 54.00 ± 3.06 (50.0 / 60.0 / 52.0) | 54.00 ± 0.00 (54.0 / 54.0 / 54.0) |
+
+Mean ± sample SEM over the 3 runs. Per-bucket accuracy, averaged over runs
+(correct / total per run in parentheses for run 1, 2, 3):
+
+| Bucket | Original (fork `pred_agent.py`) | Harbor |
+|--------|------------------------------|--------|
+| short (18)  | 42.6 (6, 9, 8)   | 48.1 (8, 9, 9)   |
+| medium (21) | 60.3 (14, 13, 11) | 55.6 (12, 12, 11) |
+| long (11)   | 60.6 (5, 8, 7)   | 60.6 (7, 6, 7)   |
+| easy (17)   | 60.8 (10, 11, 10) | 64.7 (10, 12, 11) |
+| hard (33)   | 50.5 (15, 19, 16) | 48.5 (17, 15, 16) |
+
+Notes on the runs:
+
+- All 300 trials produced a verdict; no trial errored out on the Harbor side
+  except one safety refusal (below), and no agent run timed out on either side.
+  Per run the agent spent about $0.30 (Haiku 5.5 list price, from Claude Code's
+  own cost accounting); Harbor jobs took 35–42 minutes each including image
+  builds.
+- Two trials ended without an answer file, scored 0 on both sides exactly as
+  upstream `result.py` scores a missing prediction: fork run 3 on
+  `6719ef50bb02136c067d4911` (the agent reported it could not locate the passage
+  and declined to answer) and Harbor run 3 on `66f950acbb02136c067c5021`, where
+  the model API returned a safety refusal (`stop_reason: refusal`; Harbor records
+  it as `AgentSafetyRefusalError`, the trial still grades 0). The latter task was
+  answered incorrectly in all five other runs, so neither event changes the
+  accuracy.
+- Complete job directories (Harbor: trial logs, `artifacts/app/answer.txt`,
+  verifier output, regradable with `harbor regrade`; fork: pred.py-format JSONL
+  plus per-question Claude Code stream logs, session files and answer files) are
+  retained for all six runs and can be shared on request.
+
+**Why the file-reading protocol on both sides.** Upstream LongBench v2 is a
+*single-call, truncated-context* setting: `pred.py` places the whole context in
+one prompt and cuts the middle if it exceeds the model window. This adapter is a
+*file-reading agent* setting: the agent reads `/app/context.txt` with its own
+tools, possibly selectively, across many calls. The parity row therefore drives
+the same CLI agent against a byte-identical instruction and context file on
+both sides (the fork runner mirrors Harbor's `claude-code` invocation flag for
+flag), so the only thing that differs is the harness. The unmodified `pred.py`
+single-call numbers were not produced as a reference row: `pred.py` truncates
+with a model tokenizer from `config/model2path.json`, which does not exist for
+Claude models, so a Claude run would already require modifying `pred.py`, and
+any gap to the agent protocol would be a property of the protocol, not of the
+adapter.
 
 **Parity subset (50 tasks, `--split parity`).** Length-proportional (18 short /
 21 medium / 11 long), evenly spaced in pinned dataset order within each bucket
@@ -288,36 +337,19 @@ total.
 
 </details>
 
-**Two protocols, reported separately.** Upstream LongBench v2 is a
-*single-call, truncated-context* setting: the whole context is placed in one
-prompt and, if it exceeds the model's window, the middle is cut
-(`pred.py`). This adapter is a *file-reading agent* setting: the agent reads
-`/app/context.txt` with its own tools, possibly selectively, across many
-calls. The comparison will therefore carry one row per protocol so the two are
-never conflated: (a) *file-reading agent protocol* — the fork's runner drives
-the same CLI agent against the same context file and prompt as Harbor does,
-which is the apples-to-apples parity row; (b) *upstream single-call protocol*
-— the unmodified `pred.py` numbers for the same model, reported alongside as
-the reference the paper used, not as a parity target. Any gap between (a) and
-(b) is a property of the protocol, not of the adapter.
-
-| Agent | Model | Metric | Number of Runs | Dataset Size | Original Benchmark Performance | Harbor Adapter Performance |
-|-------|-------|--------|----------------|--------------|--------------------------------|----------------------------|
-| claude-code (file-reading agent protocol, both sides) | claude-haiku-5-5 | Accuracy | 3 | 50 | TBD | TBD |
-| upstream `pred.py` (single-call, truncated context) — reference only | claude-haiku-5-5 | Accuracy | 3 | 50 | TBD | n/a |
-
 Reproduction requirements and steps:
 
 ```bash
-# Original side (fork link to be added): per-question CLI-agent runner using prompts/0shot.txt
-git clone https://github.com/THUDM/LongBench.git && cd LongBench && git checkout 2e00731f8d0bff23dc4325161044d0ed8af94c1e
-python pred_agent.py --agent claude-code --model claude-haiku-5-5   # added in the parity fork: file-reading agent protocol
-python pred.py --model claude-haiku-5-5                            # unmodified upstream: single-call, truncated-context reference
+# Original side: fork https://github.com/JLzhang0426/LongBench/tree/harbor-parity
+#   (upstream 2e00731f + pred_agent.py, prompts/0shot_agent.txt, agent/Dockerfile, parity_ids.txt)
+git clone -b harbor-parity https://github.com/JLzhang0426/LongBench.git && cd LongBench
+docker build --build-arg CLAUDE_CODE_VERSION=2.1.333 -t longbench-v2-claude-code:2.1.333 agent/
+export ANTHROPIC_API_KEY=... ANTHROPIC_BASE_URL=...   # parity gateway credentials
+for i in 1 2 3; do python pred_agent.py --model claude-haiku-5-5 --ids parity_ids.txt --tag run$i; done   # file-reading agent protocol
 python result.py
-
 # Harbor side (from the adapters repository root)
-uv run --project src/longbench-v2 longbench-v2 --output-dir datasets/longbench-v2 --split parity
-uv run --project src/longbench-v2 harbor run -c src/longbench-v2/run_longbench-v2.yaml -a claude-code -m claude-haiku-5-5
+uv run --project src/longbench-v2 longbench-v2 --output-dir datasets/longbench-v2-parity --split parity
+for i in 1 2 3; do uv run --project src/longbench-v2 harbor run -c src/longbench-v2/run_longbench-v2-parity.yaml --jobs-dir jobs/parity-run$i; done
 ```
 
 Accuracy = fraction of tasks with reward 1.0; per-split numbers come from
